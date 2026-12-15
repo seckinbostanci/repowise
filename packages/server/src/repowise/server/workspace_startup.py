@@ -169,6 +169,7 @@ def _publish_registry(
     # Without a registry, chat tools resolve every alias against the primary
     # wiki.db and fail. It holds its own lazily opened per-repo handles,
     # separate from workspace_sessions (merging the two is a known TODO).
+    from repowise.core.persistence.database import get_configured_db_url
     from repowise.core.workspace.registry import RepoRegistry
     from repowise.server.chat_tools import set_tool_workspace
 
@@ -176,6 +177,9 @@ def _publish_registry(
         workspace_root=ws_root,
         ws_config=ws_config,
         embedder_factory=embedder_factory,
+        # A configured database holds every member: without it each context
+        # would open the store with no repository to default to.
+        db_url=get_configured_db_url(),
     )
     app_state.repo_registry = repo_registry
     set_tool_workspace(registry=repo_registry, workspace_root=str(ws_root))

@@ -403,3 +403,34 @@ async def test_a_configured_database_feeds_the_store_with_no_wiki_db(tmp_path, m
     assert rows(path, "SELECT alias, indexed FROM repos ORDER BY alias") == [
         ("api", 1), ("new", 0), ("web", 1)
     ]
+
+
+async def test_the_servers_chat_registry_defaults_each_member_to_its_own_row(
+    tmp_path, monkeypatch
+):
+    """Served from a configured database, a member's context must not default to the first row."""
+    from types import SimpleNamespace
+
+    from repowise.core.persistence.database import create_engine, init_db
+    from repowise.core.workspace.registry import REPOSITORY_ID_INFO_KEY
+    from repowise.server import chat_tools, workspace_startup
+
+    url = f"sqlite+aiosqlite:///{(tmp_path / 'shared.db').as_posix()}"
+    monkeypatch.setenv("REPOWISE_DB_URL", url)
+    engine = create_engine(url)
+    await init_db(engine)
+    await engine.dispose()
+    config, root = await make_workspace(tmp_path)
+    monkeypatch.setattr(chat_tools, "set_tool_workspace", lambda **_: None)
+    state = SimpleNamespace()
+
+    workspace_startup._publish_registry(state, config, root, None)
+
+    try:
+        for alias in ("api", "web"):
+            ctx = await state.repo_registry.get(alias)
+            async with ctx.session_factory() as session:
+                assert session.info[REPOSITORY_ID_INFO_KEY] == f"repo-{alias}"
+        assert not any(repo_db_path(r).exists() for r in resolved(config, root).values())
+    finally:
+        await state.repo_registry.close()
