@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
@@ -158,9 +159,7 @@ async def get_workspace(
     ws_root = getattr(request.app.state, "workspace_root", None)
     ws_root_path = Path(ws_root) if ws_root else None
 
-    all_stats = (
-        await _stats(ws_config, ws_root_path) if ws_root_path else {}
-    )
+    all_stats = await _stats(ws_config, ws_root_path) if ws_root_path else {}
     repo_entries = []
     for r in ws_config.repos:
         stats = dict(all_stats.get(r.alias, {}))
@@ -362,7 +361,8 @@ async def get_co_change_structure(
             source_file=source_file,
             target_repo=target_repo,
             target_file=target_file,
-        )    )
+        )
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -383,9 +383,7 @@ async def get_workspace_graph(
     ws_root_path = Path(ws_root) if ws_root else None
 
     # Build nodes from repo metadata
-    all_stats = (
-        await _stats(ws_config, ws_root_path, member_stats) if ws_root_path else {}
-    )
+    all_stats = await _stats(ws_config, ws_root_path, member_stats) if ws_root_path else {}
     repo_id_map: dict[str, str] = {}  # alias → repo_id
     nodes: list[WorkspaceGraphNode] = []
     for r in ws_config.repos:
@@ -685,9 +683,7 @@ async def get_workspace_actions(
     ws_root = getattr(request.app.state, "workspace_root", None)
     ws_root_path = Path(ws_root) if ws_root else None
 
-    all_stats = (
-        await _stats(ws_config, ws_root_path) if ws_root_path else {}
-    )
+    all_stats = await _stats(ws_config, ws_root_path) if ws_root_path else {}
     repos: list[WorkspaceRepoActions] = []
     for r in ws_config.repos:
         repo_id = all_stats.get(r.alias, {}).get("repo_id")
@@ -744,8 +740,7 @@ async def get_workspace_actions(
                     title=f"Resolve {count} breaking contract change{'' if count == 1 else 's'}",
                     impact=(
                         "A provider changed a route, topic or table that another repository "
-                        "consumes"
-                        + (f"; {', '.join(impacted)} depend on it." if impacted else ".")
+                        "consumes" + (f"; {', '.join(impacted)} depend on it." if impacted else ".")
                     ),
                     count=count,
                     repos=impacted,
@@ -772,13 +767,14 @@ async def get_workspace_setup(
     _require_workspace(ws_config)
     ws_root = getattr(request.app.state, "workspace_root", None)
     ws_root_path = Path(ws_root) if ws_root else None
-    all_stats = (
-        await _stats(ws_config, ws_root_path) if ws_root_path else {}
-    )
-    repos = [
-        await _member_setup(request, r, all_stats.get(r.alias, {}).get("repo_id"))
-        for r in ws_config.repos
-    ]
+    all_stats = await _stats(ws_config, ws_root_path) if ws_root_path else {}
+    gate = asyncio.Semaphore(_SETUP_BUILDS)
+
+    async def one(member) -> WorkspaceSetupRepo:
+        async with gate:
+            return await _kept_member_setup(request, member, all_stats.get(member.alias, {}))
+
+    repos = list(await asyncio.gather(*(one(r) for r in ws_config.repos)))
     waiting = [r.path for r in repos if r.open > 0]
     return WorkspaceSetupResponse(
         repos=repos,
@@ -787,6 +783,36 @@ async def get_workspace_setup(
         offer="finish_setup" if any(r.offer for r in repos) else None,
         prompt=render_finish_setup_workspace(waiting, flavor) if waiting else None,
     )
+
+
+#: How long a member's built row is served. Building it walks the checkout and
+#: builds the actions view; a configured Postgres keeps no stored view
+#: (``read_snapshots``: readers store on SQLite only), so without this every
+#: load builds every member again.
+SETUP_ROW_SECONDS = 3600.0
+#: Members built at once: below the five connections the server's pool holds.
+_SETUP_BUILDS = 4
+#: Built rows by repo id: ``(monotonic time, key, row)``.
+_setup_rows: dict[str, tuple[float, Any, WorkspaceSetupRepo]] = {}
+
+
+async def _kept_member_setup(request: Request, member, stats: dict) -> WorkspaceSetupRepo:
+    """:func:`_member_setup`, kept for :data:`SETUP_ROW_SECONDS` or until the
+    member is indexed again or a setup write names it."""
+    from repowise.server.services import setup_status
+
+    repo_id = stats.get("repo_id")
+    if not repo_id:
+        return await _member_setup(request, member, None)
+    # Read before the build, so a write landing during it is seen by the next load.
+    key = (setup_status._walk_epoch(repo_id), stats.get("indexed_at"))
+    hit = _setup_rows.get(repo_id)
+    if hit is not None and hit[1] == key and time.monotonic() - hit[0] < SETUP_ROW_SECONDS:
+        return hit[2]
+    row = await _member_setup(request, member, repo_id)
+    if row.status == "available":  # a failed read is tried again on the next load
+        _setup_rows[repo_id] = (time.monotonic(), key, row)
+    return row
 
 
 async def _member_setup(request: Request, member, repo_id: str | None) -> WorkspaceSetupRepo:
@@ -1239,4 +1265,3 @@ async def remove_workspace_repo(
         alias=alias,
         remaining_repos=len(ws_config.repos),
     )
-

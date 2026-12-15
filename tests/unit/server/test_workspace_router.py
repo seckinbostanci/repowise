@@ -2074,6 +2074,43 @@ class TestGetWorkspaceSetup:
         assert "this workspace: `./backend`." in data["prompt"]
         assert "`./frontend`" not in data["prompt"]
 
+    @pytest.mark.asyncio
+    async def test_a_built_row_is_served_again_until_the_member_is_reindexed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from repowise.server.schemas.actions import WorkspaceSetupRepo
+
+        built: list[str] = []
+        failing = {"frontend"}
+        stats = {
+            "backend": {"repo_id": "r1", "indexed_at": "t1"},
+            "frontend": {"repo_id": "r2", "indexed_at": "t1"},
+        }
+
+        async def member(request, r, repo_id):
+            built.append(r.alias)
+            status = "unavailable" if r.alias in failing else "available"
+            return WorkspaceSetupRepo(alias=r.alias, path=r.path, repo_id=repo_id, status=status)
+
+        monkeypatch.setattr(workspace, "_member_setup", member)
+        monkeypatch.setattr(workspace, "_member_stats", lambda *a, **k: stats)
+        monkeypatch.setattr(workspace, "_setup_rows", {})
+        app = _make_workspace_app(ws_config=_make_ws_config(), workspace_root=str(tmp_path))
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            first = (await c.get("/api/workspace/setup")).json()
+            second = (await c.get("/api/workspace/setup")).json()
+            # Kept: the built row. Not kept: the read that failed.
+            assert sorted(built) == ["backend", "frontend", "frontend"]
+            assert [r["alias"] for r in second["repos"]] == ["backend", "frontend"]
+            assert first["repos"][0] == second["repos"][0]
+            stats["backend"] = {"repo_id": "r1", "indexed_at": "t2"}
+            failing.clear()
+            await c.get("/api/workspace/setup")
+            assert sorted(built) == ["backend"] * 2 + ["frontend"] * 3
+            monkeypatch.setattr(workspace, "SETUP_ROW_SECONDS", 0.0)
+            await c.get("/api/workspace/setup")
+            assert len(built) == 7
+
     def test_stored_data_that_no_longer_counts_reads_stale_never_on(self) -> None:
         assert workspace._evidence_state(True, (), stale=True) == "stale"
         assert workspace._evidence_state(True, ()) == "on"
