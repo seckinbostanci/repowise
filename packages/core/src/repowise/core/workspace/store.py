@@ -109,14 +109,14 @@ def store_path(workspace_root: Path) -> Path:
 
 def repo_stamp(repo_path: Path) -> str:
     """What must move for a repo's rows to be re-read."""
-    from .registry import repo_db_path
+    from .registry import repo_has_store
 
     try:
         st = (repo_path / ".repowise" / "state.json").stat()
         state = f"{st.st_mtime_ns}:{st.st_size}"
     except OSError:
         state = "-"
-    return f"{state}|{int(repo_db_path(repo_path).is_file())}"
+    return f"{state}|{int(repo_has_store(repo_path))}"
 
 
 @dataclass
@@ -272,10 +272,15 @@ def discard(path: Path) -> None:
 
 
 async def read_repo_rows(alias: str, repo_path: Path, services: list[tuple[str, str]]) -> RepoRows:
-    """Read one repo's store rows from its ``wiki.db``; never raises."""
+    """Read one repo's store rows from its index; never raises."""
+    from repowise.core.persistence.database import get_configured_db_url
+
     from .registry import repo_db_path
     from .repo_stats import stamped_member_stats
 
+    if get_configured_db_url() is not None:
+        # No wiki.db to stamp or read: the figures come through the session.
+        return await _read_index(alias, repo_path, services, stats=True)
     db_path = repo_db_path(repo_path)
     if not db_path.is_file():
         return RepoRows()
@@ -286,7 +291,9 @@ async def read_repo_rows(alias: str, repo_path: Path, services: list[tuple[str, 
     return rows
 
 
-async def _read_index(alias: str, repo_path: Path, services: list[tuple[str, str]]) -> RepoRows:
+async def _read_index(
+    alias: str, repo_path: Path, services: list[tuple[str, str]], *, stats: bool = False
+) -> RepoRows:
     from .registry import open_repo_db
 
     try:
@@ -296,7 +303,7 @@ async def _read_index(alias: str, repo_path: Path, services: list[tuple[str, str
         return RepoRows(error=f"{type(exc).__name__}: {exc}"[:200])
     try:
         async with session_factory() as session:
-            return await _read(session, repo_path, services)
+            return await _read(session, repo_path, services, stats=stats)
     except Exception as exc:
         _log.warning("Workspace store: could not read the index of %r", alias, exc_info=True)
         return RepoRows(error=f"{type(exc).__name__}: {exc}"[:200])
@@ -304,7 +311,9 @@ async def _read_index(alias: str, repo_path: Path, services: list[tuple[str, str
         await engine.dispose()
 
 
-async def _read(session: Any, repo_path: Path, services: list[tuple[str, str]]) -> RepoRows:
+async def _read(
+    session: Any, repo_path: Path, services: list[tuple[str, str]], *, stats: bool = False
+) -> RepoRows:
     from sqlalchemy import select
 
     from repowise.core.components.store import load_repo_components
@@ -395,6 +404,12 @@ async def _read(session: Any, repo_path: Path, services: list[tuple[str, str]]) 
             "hotspot_health": snap.hotspot_health,
             "maintainability_average": snap.maintainability_average,
         }
+    if stats:
+        from .registry import repo_db_path
+        from .repo_stats import shared_member_stats, stats_stamp
+
+        rows.stats_stamp = stats_stamp(repo_db_path(repo_path))
+        rows.stats = await shared_member_stats(session, repo, repo_path)
     return rows
 
 

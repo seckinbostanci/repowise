@@ -18,7 +18,8 @@ from repowise.core.persistence.models import (
 )
 from repowise.core.workspace.config import RepoEntry, WorkspaceConfig
 from repowise.core.workspace.registry import open_repo_db, repo_db_path
-from repowise.core.workspace.repo_stats import db_stamp, member_stats
+from repowise.core.workspace.repo_index import checkout_repository
+from repowise.core.workspace.repo_stats import db_stamp, member_stats, shared_member_stats
 from repowise.core.workspace.store import (
     SCHEMA_VERSION,
     lookup_symbols,
@@ -353,3 +354,52 @@ def test_db_stamp_moves_on_a_wal_commit_and_never_on_a_read(tmp_path):
         assert db_stamp(db) != stamp
     finally:
         holder.close()
+
+
+async def test_session_member_stats_equal_the_raw_read_of_a_wiki_db(tmp_path):
+    config, root = await make_workspace(tmp_path)
+    for alias, repo in resolved(config, root).items():
+        engine, factory = await open_repo_db(repo)
+        try:
+            async with factory() as session:
+                row = await checkout_repository(session, repo)
+                assert await shared_member_stats(session, row, repo) == member_stats(
+                    repo_db_path(repo)
+                ), alias
+        finally:
+            await engine.dispose()
+
+
+async def test_a_configured_database_feeds_the_store_with_no_wiki_db(tmp_path, monkeypatch):
+    """Members of a shared database have no ``wiki.db``: their rows are the index."""
+    from repowise.core.persistence.database import create_engine, init_db
+
+    url = f"sqlite+aiosqlite:///{(tmp_path / 'shared.db').as_posix()}"
+    monkeypatch.setenv("REPOWISE_DB_URL", url)
+    engine = create_engine(url)
+    await init_db(engine)
+    await engine.dispose()
+    config, root = await make_workspace(tmp_path)
+    (root / "new").mkdir()  # a member the database has no row for
+    config = make_config("api", "web", "new")
+    wanted = resolved(config, root)
+
+    path = await refresh_workspace_store(config, root)
+
+    assert not any(repo_db_path(r).exists() for r in wanted.values())
+    stored = read_member_stats(path, wanted)
+    assert {a: (s["repo_id"], s["status"], s["file_count"], s["symbol_count"])
+            for a, s in stored.items()} == {
+        "api": ("repo-api", "indexed", 1, 2),
+        "web": ("repo-web", "indexed", 1, 2),
+    }
+    assert symbols(path, ["render", "serve"]) == {
+        "render": [("web", "src/ui.ts::render", "src/ui.ts")],
+        "serve": [
+            ("api", "src/app.py::serve", "src/app.py"),
+            ("web", "src/ui.ts::serve", "src/ui.ts"),
+        ],
+    }
+    assert rows(path, "SELECT alias, indexed FROM repos ORDER BY alias") == [
+        ("api", 1), ("new", 0), ("web", 1)
+    ]

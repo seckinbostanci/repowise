@@ -234,13 +234,13 @@ class WorkspaceReportContext:
         """
         if key in self._cache:
             return self._cache[key]
-        from repowise.core.workspace.registry import open_repo_db, repo_db_path
+        from repowise.core.workspace.registry import open_repo_db, repo_has_store
         from repowise.core.workspace.repo_index import checkout_repository
 
         out: dict[str, Any] = {}
         for entry in self.config().repos:
             root = (self.ws_root / entry.path).resolve()
-            if not repo_db_path(root).is_file():
+            if not repo_has_store(root):
                 continue
             try:
                 engine, sessions = await open_repo_db(root)

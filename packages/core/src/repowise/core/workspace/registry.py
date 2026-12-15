@@ -74,6 +74,14 @@ def repo_db_path(repo_path: Path) -> Path:
     return repo_path / ".repowise" / "wiki.db"
 
 
+def repo_has_store(repo_path: Path) -> bool:
+    """Whether *repo_path* has a store to open: its own ``wiki.db``, or the
+    configured database every member shares, where its row is the answer."""
+    from repowise.core.persistence.database import get_configured_db_url
+
+    return get_configured_db_url() is not None or repo_db_path(repo_path).is_file()
+
+
 async def open_repo_db(repo_path: Path) -> tuple[Any, async_sessionmaker[AsyncSession]]:
     """Open a repo's ``wiki.db``, returning ``(engine, session_factory)``.
 
@@ -82,8 +90,20 @@ async def open_repo_db(repo_path: Path) -> tuple[Any, async_sessionmaker[AsyncSe
     caller owns the engine and must dispose it. Shared with :mod:`.repo_index`,
     which needs the same connection without the search and vector stores.
     """
-    from repowise.core.persistence.database import create_engine, get_db_url, init_db
+    from repowise.core.persistence.database import (
+        create_engine,
+        get_configured_db_url,
+        get_db_url,
+        init_db,
+    )
 
+    shared = get_configured_db_url()
+    if shared is not None:
+        # The configured database holds every member, and whoever wrote the
+        # member's rows initialised it: opening wiki.db here would create an
+        # empty SQLite file beside a repo whose index lives elsewhere.
+        engine = create_engine(shared)
+        return engine, async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
     engine = create_engine(get_db_url(f"sqlite:///{repo_db_path(repo_path).as_posix()}"))
     await init_db(engine)
     return engine, async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)

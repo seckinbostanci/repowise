@@ -34,11 +34,11 @@ async def _member(
     from sqlalchemy.exc import SQLAlchemyError
 
     from repowise.core.persistence.database import schema_behind
-    from repowise.core.workspace.registry import open_repo_db, repo_db_path
+    from repowise.core.workspace.registry import open_repo_db, repo_has_store
     from repowise.core.workspace.repo_index import checkout_repository
 
     entry: dict[str, Any] = {"alias": alias, "name": root.name}
-    if not repo_db_path(root).is_file():
+    if not repo_has_store(root):
         return {**entry, "indexed": False}, []
     unreadable = ({**entry, "index_state": "unreadable"}, [])
     try:

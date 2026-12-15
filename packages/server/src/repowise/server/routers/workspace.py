@@ -76,6 +76,27 @@ def _require_workspace(ws_config: object) -> None:
         raise HTTPException(status_code=404, detail="Not running in workspace mode")
 
 
+_store_refresh = asyncio.Lock()
+
+
+async def _stats(ws_config, ws_root: Path, read=query_repo_stats) -> dict[str, dict]:
+    """:func:`_member_stats` off the event loop. A configured database has no
+    ``wiki.db`` to read live, so the workspace store is brought up to date first:
+    it is then the one source of every member's figures."""
+    from repowise.core.persistence.database import get_configured_db_url
+
+    if get_configured_db_url() is not None:
+        from repowise.core.workspace.store import refresh_workspace_store
+
+        # One page load asks several endpoints at once: the first reads every member.
+        async with _store_refresh:
+            try:
+                await refresh_workspace_store(ws_config, ws_root)
+            except Exception:
+                _log.warning("workspace store refresh failed", exc_info=True)
+    return await asyncio.to_thread(_member_stats, ws_config, ws_root, read)
+
+
 def _member_stats(ws_config, ws_root: Path, read=query_repo_stats) -> dict[str, dict]:
     """``alias -> member stats`` for every configured repo: the workspace
     store's row when it is current, else *read* of the repo's own ``wiki.db``.
@@ -138,7 +159,7 @@ async def get_workspace(
     ws_root_path = Path(ws_root) if ws_root else None
 
     all_stats = (
-        await asyncio.to_thread(_member_stats, ws_config, ws_root_path) if ws_root_path else {}
+        await _stats(ws_config, ws_root_path) if ws_root_path else {}
     )
     repo_entries = []
     for r in ws_config.repos:
@@ -363,7 +384,7 @@ async def get_workspace_graph(
 
     # Build nodes from repo metadata
     all_stats = (
-        await asyncio.to_thread(_member_stats, ws_config, ws_root_path, member_stats) if ws_root_path else {}
+        await _stats(ws_config, ws_root_path, member_stats) if ws_root_path else {}
     )
     repo_id_map: dict[str, str] = {}  # alias → repo_id
     nodes: list[WorkspaceGraphNode] = []
@@ -665,7 +686,7 @@ async def get_workspace_actions(
     ws_root_path = Path(ws_root) if ws_root else None
 
     all_stats = (
-        await asyncio.to_thread(_member_stats, ws_config, ws_root_path) if ws_root_path else {}
+        await _stats(ws_config, ws_root_path) if ws_root_path else {}
     )
     repos: list[WorkspaceRepoActions] = []
     for r in ws_config.repos:
@@ -752,7 +773,7 @@ async def get_workspace_setup(
     ws_root = getattr(request.app.state, "workspace_root", None)
     ws_root_path = Path(ws_root) if ws_root else None
     all_stats = (
-        await asyncio.to_thread(_member_stats, ws_config, ws_root_path) if ws_root_path else {}
+        await _stats(ws_config, ws_root_path) if ws_root_path else {}
     )
     repos = [
         await _member_setup(request, r, all_stats.get(r.alias, {}).get("repo_id"))

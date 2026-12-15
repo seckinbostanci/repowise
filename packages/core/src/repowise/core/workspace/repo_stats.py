@@ -195,6 +195,96 @@ def member_stats(db_path: Path) -> dict[str, Any]:
     return {**query_repo_stats(db_path), "top_language": query_top_language(db_path)}
 
 
+async def shared_member_stats(session: Any, repo: Any, repo_path: Path) -> dict[str, Any]:
+    """:func:`member_stats` for a member of a configured database.
+
+    Such a member has no ``wiki.db`` to read, and its tables hold every
+    member's rows, so each figure is scoped to *repo*: the same counts as the
+    raw-sqlite reads above, through the session.
+    """
+    from sqlalchemy import Integer, and_, case, cast, func, select
+
+    from repowise.core.persistence.crud.external_systems import (
+        count_files,
+        count_symbols,
+        indexed_file,
+    )
+    from repowise.core.persistence.crud.tombstoned_pages import live_page
+    from repowise.core.persistence.models import GitMetadata, GraphNode, HealthFileMetric, Page
+
+    rid = repo.id
+    result: dict[str, Any] = {
+        "repo_id": rid,
+        "file_count": await count_files(session, rid),
+        "symbol_count": await count_symbols(session, rid),
+        "status": "indexed",
+        "docs_enabled": False,
+        "docs_skip_reason": None,
+    }
+    if repo.updated_at is not None:
+        from .update import synced_at_iso
+
+        result["indexed_at"] = synced_at_iso(repo.updated_at.isoformat())
+    _read_docs_state(repo_path / ".repowise" / "wiki.db", result)
+
+    pages, fresh, confidence = (
+        await session.execute(
+            select(
+                func.count(),
+                func.sum(case((Page.freshness_status == "fresh", 1), else_=0)),
+                func.avg(Page.confidence),
+            ).where(Page.repository_id == rid, live_page())
+        )
+    ).one()
+    result["page_count"] = int(pages or 0)
+    result["fresh_page_count"] = int(fresh or 0)
+    result["doc_coverage_pct"] = round(float(confidence or 0.0) * 100, 1)
+
+    g, h = GitMetadata, HealthFileMetric
+    origin = case(
+        (and_(h.code_origin.is_not(None), h.code_origin != ""), h.code_origin),
+        (h.is_test.is_(True), "test"),
+        else_="production",
+    )
+    result["hotspot_count"] = int(
+        await session.scalar(
+            select(func.count(g.id))
+            .outerjoin(h, and_(h.repository_id == g.repository_id, h.file_path == g.file_path))
+            .where(g.repository_id == rid, g.is_hotspot.is_(True))
+            .where(origin.not_in(MAP_HELD_ORIGINS))
+        )
+        or 0
+    )
+
+    nloc = cast(func.coalesce(h.nloc, 0), Integer)
+    weight = case((nloc > 1, nloc), else_=1)
+    weighted, total = (
+        await session.execute(
+            select(func.sum(h.score * weight), func.sum(weight)).where(
+                h.repository_id == rid, h.score.is_not(None)
+            )
+        )
+    ).one()
+    result["health_score"] = (
+        max(0.0, min(100.0, round(float(weighted) / float(total) * 10.0, 1))) if total else None
+    )
+
+    language = await session.scalar(
+        select(GraphNode.language)
+        .where(
+            GraphNode.repository_id == rid,
+            indexed_file(),
+            GraphNode.language.is_not(None),
+            GraphNode.language != "",
+        )
+        .group_by(GraphNode.language)
+        .order_by(func.count().desc())
+        .limit(1)
+    )
+    result["top_language"] = language or "unknown"
+    return result
+
+
 def db_stamp(db_path: Path) -> str:
     """What moves when anything commits to *db_path*: the main file, plus the
     WAL while it holds frames. An empty WAL (a reader opened the file) is

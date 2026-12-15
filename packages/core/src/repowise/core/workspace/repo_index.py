@@ -405,10 +405,12 @@ async def checkout_repository(session: AsyncSession, repo_path: Path) -> Any:
     from sqlalchemy import select
 
     from repowise.core.persistence.crud.repository import get_repository_by_path
+    from repowise.core.persistence.database import get_configured_db_url
     from repowise.core.persistence.models import Repository
 
     repo = await get_repository_by_path(session, str(repo_path))
-    if repo is None:
+    # A configured database holds every member: its newest row is another repo's.
+    if repo is None and get_configured_db_url() is None:
         repo = (
             await session.execute(
                 select(Repository).order_by(Repository.updated_at.desc()).limit(1)
@@ -419,9 +421,11 @@ async def checkout_repository(session: AsyncSession, repo_path: Path) -> Any:
 
 async def open_repo_index(alias: str, repo_path: Path) -> RepoIndex | None:
     """Open *repo_path*'s ``wiki.db`` read side, or None when it has no index."""
-    from .registry import open_repo_db, repo_db_path
+    from repowise.core.persistence.database import get_configured_db_url
 
-    if not repo_db_path(repo_path).is_file():
+    from .registry import open_repo_db, repo_has_store
+
+    if not repo_has_store(repo_path):
         return None
     engine, session_factory = await open_repo_db(repo_path)
 
@@ -429,6 +433,8 @@ async def open_repo_index(alias: str, repo_path: Path) -> RepoIndex | None:
     ok = False
     try:
         repo = await checkout_repository(session, repo_path)
+        if repo is None and get_configured_db_url() is not None:
+            return None  # a member the shared database has no row for: not indexed
         if repo is None:
             raise LookupError(f"No repository row in {repo_path}")
         index = RepoIndex(alias, repo_path, session, engine, repo_id=repo.id)

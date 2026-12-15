@@ -342,9 +342,9 @@ def _with_repo_excludes(base: Callable[[str], bool], patterns: list[str]) -> Cal
 
 
 def _has_index(repo_path: Path) -> bool:
-    from .registry import repo_db_path
+    from .registry import repo_has_store
 
-    return repo_db_path(repo_path).is_file()
+    return repo_has_store(repo_path)
 
 
 def _read_quietly(path: Path) -> ContractStore | None:
