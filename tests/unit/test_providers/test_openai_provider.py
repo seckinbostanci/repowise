@@ -495,6 +495,7 @@ class _EmptyChatStream:
         "openai/gpt-5.6-sol-2026-08-01",
         "gpt-6-luna",
         "gpt-6-sol",
+        "gpt-6.2-astra",
     ],
 )
 async def test_stream_chat_disables_gpt_5_6_reasoning_with_function_tools(model):

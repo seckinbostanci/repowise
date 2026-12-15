@@ -184,7 +184,10 @@ def _openai_chat_tool_kwargs(model: str, *, has_tools: bool) -> dict[str, Any]:
     are attached. Migrating the shared chat protocol is a separate change.
     """
     leaf = _model_leaf(model)
-    if has_tools and (leaf in ("gpt-5.6", "gpt-6") or leaf.startswith(("gpt-5.6-", "gpt-6-"))):
+    # gpt-6.2 answers a tool call that carries reasoning with a 400 naming this
+    # setting (seen on gpt-6.2-astra). Not every gpt-6.x: gpt-6.1 rejects `none`.
+    families = ("gpt-5.6-", "gpt-6-", "gpt-6.2-")
+    if has_tools and (leaf in ("gpt-5.6", "gpt-6", "gpt-6.2") or leaf.startswith(families)):
         return {"reasoning_effort": "none"}
     return {}
 
