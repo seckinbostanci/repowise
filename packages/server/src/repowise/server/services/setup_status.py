@@ -25,14 +25,17 @@ a write.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import sqlite3
 import threading
 import time
 from collections.abc import Callable, Coroutine
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -194,12 +197,27 @@ async def _served(
     return hit
 
 
+#: The threads that wait on the probe's child processes, and the one that waits
+#: on a full doctor. Their own pools, not the loop's default one: a page that
+#: lists every repository starts a probe and a full doctor for each, and on
+#: the default pool 31 repositories held all of its threads for minutes, so
+#: every request that needs a thread waited behind them.
+_PROBE_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="setup-probe")
+_FULL_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="setup-doctor")
+
+
+def _on(pool: ThreadPoolExecutor, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """``asyncio.to_thread(fn, ...)`` on *pool*: same context, another queue."""
+    run = partial(contextvars.copy_context().run, fn, *args, **kwargs)
+    return asyncio.get_running_loop().run_in_executor(pool, run)
+
+
 async def _build_probe(repo_id: str, repo_path: Path) -> _Probe:
     started = _generation
     doctor, agents, local = await asyncio.gather(
-        asyncio.to_thread(setup_cli.doctor_json, repo_path, quick=True),
-        asyncio.to_thread(setup_cli.agents_json, repo_path),
-        asyncio.to_thread(_local_sections, repo_id, repo_path),
+        _on(_PROBE_POOL, setup_cli.doctor_json, repo_path, quick=True),
+        _on(_PROBE_POOL, setup_cli.agents_json, repo_path),
+        _on(_PROBE_POOL, _local_sections, repo_id, repo_path),
     )
     probe = _Probe(time.monotonic(), datetime.now(UTC).isoformat(), doctor, agents, local)
     if started == _generation:
@@ -214,7 +232,7 @@ async def _build_probe(repo_id: str, repo_path: Path) -> _Probe:
 
 async def _build_full_checks(repo_id: str, repo_path: Path) -> None:
     started = _generation
-    doctor = await asyncio.to_thread(setup_cli.doctor_json, repo_path)
+    doctor = await _on(_FULL_POOL, setup_cli.doctor_json, repo_path)
     if started != _generation:
         return
     if doctor is None:

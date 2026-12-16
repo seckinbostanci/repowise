@@ -1028,3 +1028,46 @@ def test_a_write_to_one_repo_keeps_the_other_repos_walks() -> None:
     setup_status._discovery("repo-a", "reports", None, walk)
     assert len(walks) == 2
     setup_status.invalidate()
+
+
+@pytest.mark.asyncio
+async def test_the_probe_and_the_full_doctor_wait_on_their_own_threads(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A page listing every repository starts both for each: on the loop's
+    default pool they held every thread other requests need."""
+    import asyncio
+    import threading
+
+    from repowise.server.services import setup_cli, setup_status
+
+    ran: dict[str, str] = {}
+
+    def doctor(_path, *, quick: bool = False):
+        ran["quick" if quick else "full"] = threading.current_thread().name
+        return {"checks": []}
+
+    def agents(_path):
+        ran["agents"] = threading.current_thread().name
+        return {}
+
+    def local(_repo_id, _path):
+        ran["local"] = threading.current_thread().name
+        return None, None, (False, {})
+
+    monkeypatch.setattr(setup_cli, "doctor_json", doctor)
+    monkeypatch.setattr(setup_cli, "agents_json", agents)
+    monkeypatch.setattr(setup_status, "_local_sections", local)
+    monkeypatch.setattr(setup_status, "_full_checks", {})
+    monkeypatch.setattr(setup_status, "_probes", {})
+
+    await setup_status._build_probe("repo-pools", tmp_path)
+    while setup_status._running:
+        await asyncio.gather(*setup_status._running, return_exceptions=True)
+
+    assert {k: v.rsplit("_", 1)[0] for k, v in ran.items()} == {
+        "quick": "setup-probe",
+        "agents": "setup-probe",
+        "local": "setup-probe",
+        "full": "setup-doctor",
+    }
