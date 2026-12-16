@@ -91,6 +91,7 @@ from ...models import (
 )
 from ...read_snapshots import (
     build_and_store,
+    build_kept,
     mark_current,
     read_snapshot,
     refresh_snapshot,
@@ -808,15 +809,29 @@ async def _ranked_view(
 ) -> dict[str, Any]:
     stored = await read_snapshot(session, repo_id, SNAPSHOT_KIND, _KEY)
     if stored is None and lookup is None and alias is None:
-        ruled = await build_and_store(
-            session, repo_id, SNAPSHOT_KIND, _KEY, lambda s: _ruled(s, repo_id)
+        ruled = await build_kept(
+            session,
+            repo_id,
+            SNAPSHOT_KIND,
+            _KEY,
+            lambda: build_and_store(
+                session, repo_id, SNAPSHOT_KIND, _KEY, lambda s: _ruled(s, repo_id)
+            ),
         )
         return _view(ruled, states, when, setup, keep_setup)
     if stored is not None and await _stored_dead_overstated(session, repo_id, lookup, alias):
         stored = None
     view = _stored_view(stored, states, when, setup, keep_setup)
     if view is None:
-        view = _view(await _ruled(session, repo_id, lookup, alias), states, when, setup, keep_setup)
+        # The cut is part of the build, so it is kept under a kind of its own.
+        ruled = await build_kept(
+            session,
+            repo_id,
+            f"{SNAPSHOT_KIND}:{alias}:{lookup is not None}",
+            _KEY,
+            lambda: _ruled(session, repo_id, lookup, alias),
+        )
+        view = _view(ruled, states, when, setup, keep_setup)
     return view
 
 

@@ -684,18 +684,21 @@ async def get_workspace_actions(
     ws_root_path = Path(ws_root) if ws_root else None
 
     all_stats = await _stats(ws_config, ws_root_path) if ws_root_path else {}
-    repos: list[WorkspaceRepoActions] = []
-    for r in ws_config.repos:
+    # A member's view that is not kept walks its checkout; one at a time, a
+    # workspace of 31 on a network mount took over a minute.
+    gate = asyncio.Semaphore(_SETUP_BUILDS)
+
+    async def one(r) -> WorkspaceRepoActions:
         repo_id = all_stats.get(r.alias, {}).get("repo_id")
         if not repo_id:
-            repos.append(
-                WorkspaceRepoActions(
-                    alias=r.alias, repo_id=None, status="unavailable", reason="Not indexed yet."
-                )
+            return WorkspaceRepoActions(
+                alias=r.alias, repo_id=None, status="unavailable", reason="Not indexed yet."
             )
-            continue
         try:
-            async with get_session(resolve_session_factory(request.app.state, repo_id)) as session:
+            async with (
+                gate,
+                get_session(resolve_session_factory(request.app.state, repo_id)) as session,
+            ):
                 view = await load_actions_view(
                     session,
                     repo_id,
@@ -704,15 +707,12 @@ async def get_workspace_actions(
                 )
         except Exception as exc:  # one repository must not cost the page
             _log.warning("workspace actions: %s unavailable: %s", r.alias, exc)
-            repos.append(
-                WorkspaceRepoActions(
-                    alias=r.alias,
-                    repo_id=repo_id,
-                    status="unavailable",
-                    reason="Could not read this repository's index.",
-                )
+            return WorkspaceRepoActions(
+                alias=r.alias,
+                repo_id=repo_id,
+                status="unavailable",
+                reason="Could not read this repository's index.",
             )
-            continue
         horizons = {}
         for key, h in view["horizons"].items():
             work = [a for a in h["actions"] if a["tier"] != "improve_signal"]
@@ -721,11 +721,11 @@ async def get_workspace_actions(
                 "actions": work[:WORKSPACE_ACTIONS_PER_REPO],
                 "total": (h["by_tier"].get("act_now", 0) + h["by_tier"].get("plan", 0)),
             }
-        repos.append(
-            WorkspaceRepoActions(
-                alias=r.alias, repo_id=repo_id, status="available", horizons=horizons
-            )
+        return WorkspaceRepoActions(
+            alias=r.alias, repo_id=repo_id, status="available", horizons=horizons
         )
+
+    repos = list(await asyncio.gather(*(one(r) for r in ws_config.repos)))
 
     cross_repo: list[WorkspaceCrossRepoAction] = []
     report = enricher.get_breaking_changes() if enricher is not None else None

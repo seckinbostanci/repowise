@@ -767,3 +767,117 @@ async def test_an_index_run_drops_the_whole_repository_queue_it_does_not_rebuild
     kinds = await _stored_kinds(file_factory)
     assert "fix_first_all" not in kinds
     assert {"fix_first", "fix_first_counts", "actions"} <= kinds
+
+
+# A store whose readers cannot store what they build (a configured Postgres)
+# keeps it in the process instead; ``_kept_here`` stands in for that store.
+
+
+@pytest.fixture
+def kept_here(monkeypatch):
+    from repowise.core.persistence import read_snapshots
+
+    read_snapshots._KEPT.clear()
+    monkeypatch.setattr(read_snapshots, "_kept_here", lambda _session: True)
+    yield read_snapshots
+    read_snapshots._KEPT.clear()
+
+
+@pytest.mark.parametrize("cut", [{}, {"alias": "member"}])
+async def test_a_store_readers_cannot_write_keeps_the_build_in_the_process(
+    async_session, kept_here, no_live_build, cut
+) -> None:
+    rid = await _seed(async_session)
+    await async_session.commit()
+    first = await load_actions_view(async_session, rid, now=NOW, **cut)
+    assert await _snapshot_rows(async_session) == 0
+
+    no_live_build()
+    assert _wire(await load_actions_view(async_session, rid, now=NOW, **cut)) == _wire(first)
+
+
+async def test_a_kept_build_is_not_served_to_the_other_cut(async_session, kept_here) -> None:
+    rid = await _seed(async_session)
+    await async_session.commit()
+    await load_actions_view(async_session, rid, now=NOW)
+    await load_actions_view(async_session, rid, now=NOW, alias="member")
+    assert len(kept_here._KEPT) == 2
+
+
+async def test_a_persons_answer_applies_to_the_kept_view(
+    async_session, kept_here, no_live_build
+) -> None:
+    rid = await _seed(async_session)
+    await async_session.commit()
+    first = (await load_actions_view(async_session, rid, now=NOW))["horizons"]["quarter"]
+    action = first["actions"][0]
+    await set_action_state(
+        async_session, rid, action["id"], state="dismissed", fingerprint=action["fingerprint"]
+    )
+    await async_session.commit()
+
+    no_live_build()
+    after = (await load_actions_view(async_session, rid, now=NOW))["horizons"]["quarter"]
+    assert action["id"] not in {a["id"] for a in after["actions"]}
+
+
+async def test_an_input_write_drops_the_kept_builds(async_session, kept_here) -> None:
+    rid = await _seed(async_session)
+    await async_session.commit()
+    before = await load_actions_view(async_session, rid, now=NOW)
+    assert len(kept_here._KEPT) == 1
+
+    await _triage(async_session, rid)
+    await async_session.commit()
+    assert len(kept_here._KEPT) == 0
+    after = await load_actions_view(async_session, rid, now=NOW)
+    assert _wire(after) != _wire(before)
+
+
+async def test_a_kept_build_is_built_again_once_it_is_old(
+    async_session, kept_here, monkeypatch
+) -> None:
+    rid = await _seed(async_session)
+    await async_session.commit()
+    builds = []
+    real = actions_loader._ruled
+
+    async def counted(*args, **kwargs):
+        builds.append(1)
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(actions_loader, "_ruled", counted)
+    await load_actions_view(async_session, rid, now=NOW)
+    await load_actions_view(async_session, rid, now=NOW)
+    assert len(builds) == 1
+
+    monkeypatch.setattr(kept_here, "KEPT_SECONDS", 0.0)
+    await load_actions_view(async_session, rid, now=NOW)
+    assert len(builds) == 2
+
+
+async def test_a_build_an_input_write_landed_under_is_not_kept(
+    async_session, kept_here, monkeypatch
+) -> None:
+    rid = await _seed(async_session)
+    await async_session.commit()
+    real = actions_loader._ruled
+
+    async def racing(session, repo_id, *args, **kwargs):
+        built = await real(session, repo_id, *args, **kwargs)
+        kept_here._drop_kept()  # an input write commits after the build read the stores
+        return built
+
+    monkeypatch.setattr(actions_loader, "_ruled", racing)
+    await load_actions_view(async_session, rid, now=NOW)
+    assert len(kept_here._KEPT) == 0
+
+
+async def test_a_store_readers_can_write_keeps_nothing_in_the_process(file_factory) -> None:
+    from repowise.core.persistence import read_snapshots
+
+    read_snapshots._KEPT.clear()
+    rid = await _seeded(file_factory)
+    await _read_view(file_factory, rid)
+    await _read_view(file_factory, rid, alias="member")
+    assert len(read_snapshots._KEPT) == 0

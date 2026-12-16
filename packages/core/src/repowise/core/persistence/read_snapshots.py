@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from functools import cache
@@ -49,6 +50,7 @@ from sqlalchemy.orm import Session
 from repowise.core import __version__
 
 from .finding_status import overlaid_tables
+from .index_cache import IndexStampCache
 from .models import ReadSnapshot
 
 logger = logging.getLogger(__name__)
@@ -131,6 +133,24 @@ NOT_READ_BY: dict[str, frozenset[str]] = {
 #: a write whose table could not be named.
 _WRITTEN = "read_snapshots_written"
 
+#: Reader builds kept in this process (:func:`build_kept`), for a store whose
+#: readers cannot store one (:func:`_write_back_engine`): by store, repository,
+#: index state, kind and key, each ``(monotonic time, payload JSON)``.
+_KEPT = IndexStampCache(512)
+#: How long one is served. An input write in this process drops them all and
+#: an index run moves the key; a write from another process that moves neither
+#: (a CLI ``coverage add``) is seen after this at the latest.
+KEPT_SECONDS = 3600.0
+#: Input writes this process has made, so a build one landed under is not kept.
+_input_writes = 0
+
+
+def _drop_kept() -> None:
+    global _input_writes
+    _input_writes += 1
+    _KEPT.clear()
+
+
 # Fail-safe: any text statement that is not a plain read counts as a write,
 # and one whose target cannot be named counts as a write to an input.
 _COMMENTS = re.compile(r"^(?:\s+|--[^\n]*\n?|/\*.*?\*/)+", re.DOTALL)
@@ -192,6 +212,7 @@ def _invalidate(session: Session) -> None:
     written = _inputs_written(session)
     if not written:
         return
+    _drop_kept()
     kept = SELF_KEYED_KINDS | {kind for kind, skip in NOT_READ_BY.items() if written <= skip}
     try:
         with session.begin_nested():
@@ -232,6 +253,7 @@ async def mark_current(session: AsyncSession, kinds: frozenset[str] = frozenset(
     await session.flush()
     written = _inputs_written(session.sync_session)
     if written:
+        _drop_kept()
         kept = (
             SELF_KEYED_KINDS
             | kinds
@@ -411,6 +433,46 @@ async def build_and_store(
         await engine.dispose()
 
 
+def _kept_here(session: AsyncSession) -> bool:
+    """Whether reader builds on this store are kept in process: its readers
+    cannot store them, so no row ever answers the next read."""
+    bind = session.bind
+    return isinstance(bind, AsyncEngine) and bind.dialect.name != "sqlite"
+
+
+async def build_kept(
+    session: AsyncSession,
+    repo_id: str,
+    kind: str,
+    key: str,
+    build: Callable[[], Awaitable[Any]],
+) -> Any:
+    """``await build()`` (JSON-ready), kept in this process for
+    :data:`KEPT_SECONDS` on a store whose readers cannot store it; built on
+    every call on one whose readers can, where the stored row answers.
+
+    Without it every read on such a store (a configured Postgres) builds the
+    view again: a workspace page builds one per member. A kept build is parsed
+    per read, as a stored row is. Ceiling: this process only, and an input
+    write committing while a build starts can leave one stale build kept, as
+    the module's Postgres ceiling allows a stored one.
+    """
+    if not _kept_here(session) or stale(session.sync_session, kind):
+        return await build()
+    at = await _KEPT.key(session, repo_id, kind, key)
+    hit = _KEPT.get(at) if at in _KEPT else None
+    if hit is not None and time.monotonic() - hit[0] < KEPT_SECONDS:
+        return json.loads(hit[1])
+    seen = _input_writes
+    value = await build()
+    if seen == _input_writes:
+        try:
+            _KEPT.remember(at, (time.monotonic(), json.dumps(value, ensure_ascii=False)))
+        except (TypeError, ValueError) as exc:  # the build is served anyway
+            logger.debug("read snapshot %s not kept: %s", kind, exc)
+    return value
+
+
 @cache
 def _adapter(tp: type) -> Any:
     # pydantic ships with repowise; imported here so opening a store stays cheap.
@@ -436,6 +498,7 @@ __all__ = [
     "SELF_KEYED_KINDS",
     "UNRELATED_TABLES",
     "build_and_store",
+    "build_kept",
     "decode_or_none",
     "mark_current",
     "read_snapshot",
