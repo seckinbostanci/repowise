@@ -86,16 +86,19 @@ async def _stats(ws_config, ws_root: Path, read=query_repo_stats) -> dict[str, d
     it is then the one source of every member's figures."""
     from repowise.core.persistence.database import get_configured_db_url
 
-    if get_configured_db_url() is not None:
-        from repowise.core.workspace.store import refresh_workspace_store
+    # One page load asks several endpoints at once: the first reads every
+    # member. The read holds the lock too: the store is one SQLite file, and on
+    # a network mount two threads of this process on it at once left one
+    # waiting half a minute in the kernel to release its file lock.
+    async with _store_refresh:
+        if get_configured_db_url() is not None:
+            from repowise.core.workspace.store import refresh_workspace_store
 
-        # One page load asks several endpoints at once: the first reads every member.
-        async with _store_refresh:
             try:
                 await refresh_workspace_store(ws_config, ws_root)
             except Exception:
                 _log.warning("workspace store refresh failed", exc_info=True)
-    return await asyncio.to_thread(_member_stats, ws_config, ws_root, read)
+        return await asyncio.to_thread(_member_stats, ws_config, ws_root, read)
 
 
 def _member_stats(ws_config, ws_root: Path, read=query_repo_stats) -> dict[str, dict]:

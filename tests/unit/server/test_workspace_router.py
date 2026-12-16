@@ -372,6 +372,28 @@ class TestGetWorkspace:
         assert again["backend"]["page_count"] == first["backend"]["page_count"] + 1
 
     @pytest.mark.asyncio
+    async def test_concurrent_loads_read_member_stats_one_at_a_time(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Two threads on the store file at once stall on a network mount."""
+        import asyncio
+        import time
+
+        inside: list[int] = []
+        peak: list[int] = []
+
+        def one_read(*_args) -> dict:
+            inside.append(1)
+            peak.append(len(inside))
+            time.sleep(0.05)
+            inside.pop()
+            return {}
+
+        monkeypatch.setattr(workspace, "_member_stats", one_read)
+        await asyncio.gather(*(workspace._stats(_make_ws_config(), tmp_path) for _ in range(3)))
+        assert peak == [1, 1, 1]
+
+    @pytest.mark.asyncio
     async def test_cross_repo_summary(self, tmp_path: Path) -> None:
         """Enricher data populates cross_repo_summary."""
         ws_config = _make_ws_config()
