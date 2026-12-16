@@ -72,6 +72,79 @@ async def load_repositories(
     return repos, indexed_repo_ids
 
 
+#: The last assembled listing: ``(key, rows)``. Assembling it opens each
+#: checkout's ``state.json`` and ``config.yaml`` five times, about 10 ms an
+#: open on a network mount: 1.6 s for 31 repositories, on the event loop, for
+#: a call every page's layout waits on.
+_listing: tuple[Any, list[RepoResponse]] | None = None
+
+
+def _file_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size
+
+
+def _is_dir(path: Path) -> bool | None:
+    try:
+        return path.is_dir()
+    except OSError:  # the assembly reads an unreadable directory as "needs_index"
+        return None
+
+
+def listing_key(
+    repos: list[Repository], indexed_repo_ids: set[str], ws_config: Any, ws_root: Any
+) -> tuple[Any, ...]:
+    """Everything the assembled rows are read from: the stored rows, the two
+    files each checkout is read through, and the workspace's members."""
+    rows = []
+    for r in repos:
+        files: tuple[Any, ...] = ()
+        if r.local_path:
+            root = Path(r.local_path) / ".repowise"
+            files = (
+                _file_identity(root / "state.json"),
+                _file_identity(root / "config.yaml"),
+                _is_dir(Path(r.local_path)),
+            )
+        rows.append(
+            (
+                r.id,
+                r.name,
+                r.url,
+                r.local_path,
+                r.default_branch,
+                r.head_commit,
+                r.settings_json,
+                r.created_at,
+                r.updated_at,
+                r.id in indexed_repo_ids,
+                files,
+            )
+        )
+    members = None
+    if ws_config is not None and ws_root is not None:
+        members = tuple(
+            (e.alias, str(e.path), bool(e.is_primary), _is_dir(Path(ws_root) / e.path))
+            for e in ws_config.repos
+        )
+    return (tuple(rows), members, str(ws_root) if ws_root else None)
+
+
+def kept_listing(key: tuple[Any, ...]) -> list[RepoResponse] | None:
+    """Copies of the rows assembled under *key*, or ``None`` when something moved."""
+    if _listing is None or _listing[0] != key:
+        return None
+    return [r.model_copy(deep=True) for r in _listing[1]]
+
+
+def keep_listing(key: tuple[Any, ...], rows: list[RepoResponse]) -> None:
+    global _listing
+    _listing = (key, [r.model_copy(deep=True) for r in rows])
+
+
 def heal_indexed_commits(responses: list[RepoResponse]) -> None:
     # The resolved indexed commit; diverged stamps keep the row's own value.
     for resp in responses:

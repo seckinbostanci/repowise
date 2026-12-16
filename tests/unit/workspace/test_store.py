@@ -434,3 +434,28 @@ async def test_the_servers_chat_registry_defaults_each_member_to_its_own_row(
         assert not any(repo_db_path(r).exists() for r in resolved(config, root).values())
     finally:
         await state.repo_registry.close()
+
+
+async def test_member_stats_open_the_store_again_only_after_it_moves(tmp_path, monkeypatch):
+    """Opening the store is a third of a second on a network mount, per page load."""
+    config, root = await make_workspace(tmp_path)
+    path = await refresh_workspace_store(config, root)
+    wanted = resolved(config, root)
+    opens = []
+    real = sqlite3.connect
+
+    def counted(*args, **kwargs):
+        opens.append(args[0])
+        return real(*args, **kwargs)
+
+    # The first read's own close moves the store file once: the second settles.
+    read_member_stats(path, wanted)
+    first = read_member_stats(path, wanted)
+    monkeypatch.setattr(sqlite3, "connect", counted)
+    assert read_member_stats(path, wanted) == first
+    assert opens == []
+
+    # A row that is no longer current is still dropped from the kept rows.
+    touch_state(root / "web")
+    assert set(read_member_stats(path, wanted)) == {"api"}
+    assert opens == []

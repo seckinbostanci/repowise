@@ -592,6 +592,14 @@ def read_repo_health(path: Path) -> dict[str, dict[str, Any]] | None:
     }
 
 
+#: The member-stats rows last read from each store, with the store file's stat
+#: (:func:`_file_stat`) they were read at. Opening the store costs a third of a
+#: second on a network mount, on every load of a workspace page; while the file
+#: has not moved the rows are the same, and each is still checked against its
+#: repo's stamps below.
+_member_rows: dict[Path, tuple[Any, list[Any]]] = {}
+
+
 def read_member_stats(path: Path, wanted: dict[str, Path]) -> dict[str, dict[str, Any]]:
     """``alias -> stored member stats`` for the repos of *wanted* (``alias ->
     repo path``) whose stored figures are still current: same path, same
@@ -607,18 +615,25 @@ def read_member_stats(path: Path, wanted: dict[str, Path]) -> dict[str, dict[str
 
     if not Path(path).is_file():
         return {}
-    try:
-        uri = f"{Path(path).resolve().as_uri()}?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True)) as conn:
-            conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
-            if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
-                return {}
-            rows = conn.execute(
-                "SELECT alias, path, stamp, stats_json, stats_stamp FROM repos "
-                "WHERE stats_json IS NOT NULL"
-            ).fetchall()
-    except sqlite3.Error:
-        return {}
+    # Read before the rows, so a write landing between the two is a miss next time.
+    stat = _file_stat(Path(path))
+    kept = _member_rows.get(Path(path))
+    if kept is not None and kept[0] == stat:
+        rows = kept[1]
+    else:
+        try:
+            uri = f"{Path(path).resolve().as_uri()}?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as conn:
+                conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+                if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+                    return {}
+                rows = conn.execute(
+                    "SELECT alias, path, stamp, stats_json, stats_stamp FROM repos "
+                    "WHERE stats_json IS NOT NULL"
+                ).fetchall()
+        except sqlite3.Error:
+            return {}
+        _member_rows[Path(path)] = (stat, rows)
     out: dict[str, dict[str, Any]] = {}
     for alias, key, stamp, stats, stored_stamp in rows:
         repo = wanted.get(alias)

@@ -37,6 +37,9 @@ from repowise.server.routers._repo_listing import (
     attach_workspace_metadata,
     flag_unindexed,
     heal_indexed_commits,
+    keep_listing,
+    kept_listing,
+    listing_key,
     load_repositories,
     unregistered_workspace_rows,
 )
@@ -244,19 +247,25 @@ async def list_repos(
     repos, indexed_repo_ids = await load_repositories(
         session, getattr(app_state, "workspace_sessions", {})
     )
-    responses = [repo_response(r) for r in repos]
-    heal_indexed_commits(responses)
-    flag_unindexed(responses, indexed_repo_ids)
-
-    # Augment with workspace metadata. We do this in a second pass (rather
-    # than during from_orm) because the workspace context lives on
-    # app.state, not on the Repository row.
     ws_config = getattr(app_state, "workspace_config", None)
     ws_root = getattr(app_state, "workspace_root", None)
-    if ws_config is not None and ws_root is not None:
-        ws_root_path = Path(ws_root)
-        matched = attach_workspace_metadata(responses, ws_config, ws_root_path, indexed_repo_ids)
-        responses.extend(unregistered_workspace_rows(ws_config, ws_root_path, matched))
+    key = listing_key(repos, indexed_repo_ids, ws_config, ws_root)
+    responses = kept_listing(key)
+    if responses is None:
+        responses = [repo_response(r) for r in repos]
+        heal_indexed_commits(responses)
+        flag_unindexed(responses, indexed_repo_ids)
+
+        # Augment with workspace metadata. We do this in a second pass (rather
+        # than during from_orm) because the workspace context lives on
+        # app.state, not on the Repository row.
+        if ws_config is not None and ws_root is not None:
+            ws_root_path = Path(ws_root)
+            matched = attach_workspace_metadata(
+                responses, ws_config, ws_root_path, indexed_repo_ids
+            )
+            responses.extend(unregistered_workspace_rows(ws_config, ws_root_path, matched))
+        keep_listing(key, responses)
 
     principal = request_principal(request)
     if principal is not None and checks_repo_access(principal):

@@ -381,3 +381,29 @@ async def test_create_without_url_or_branch_reads_them_from_git(
         "https://github.com/acme/legacy.git",
         "master",
     )
+
+
+@pytest.mark.asyncio
+async def test_list_repos_reads_a_checkout_again_only_after_its_files_move(
+    client: AsyncClient, tmp_path: Path
+) -> None:
+    """Every row is read from its checkout's state.json and config.yaml; each
+    open is a round trip on a network mount, and every page waits on this list."""
+    from repowise.server.routers import repos as repos_router
+
+    repo_dir = tmp_path / "kept-repo"
+    (repo_dir / ".repowise").mkdir(parents=True)
+    (repo_dir / ".git").mkdir()
+    created = await client.post(
+        "/api/repos", json={"index": False, "name": "kept-repo", "local_path": str(repo_dir)}
+    )
+    assert created.status_code == 201
+    with patch.object(repos_router, "repo_response", wraps=repos_router.repo_response) as read:
+        first = (await client.get("/api/repos")).json()
+        assert read.call_count == 1
+        assert (await client.get("/api/repos")).json() == first
+        assert read.call_count == 1
+
+        (repo_dir / ".repowise" / "state.json").write_text('{"run_mode": "full"}')
+        assert (await client.get("/api/repos")).status_code == 200
+        assert read.call_count == 2
